@@ -16,6 +16,7 @@
 package io.confluent.connect.jdbc.util;
 
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -29,6 +30,44 @@ public class TableDefinition {
   private final Map<String, ColumnDefinition> columnsByName = new LinkedHashMap<>();
   private final Map<String, String> pkColumnNames = new LinkedHashMap<>();
   private final TableType type;
+  private final boolean placeholder;
+  private final boolean template;
+
+  /**
+   * Create a placeholder TableDefinition that indicates a table exists but metadata
+   * has not yet been fetched. Used for cache pre-warming.
+   */
+  public static TableDefinition placeholder(TableId id) {
+    return new TableDefinition(id, true, false);
+  }
+
+  /**
+   * Private constructor for creating placeholder or template instances.
+   */
+  private TableDefinition(TableId id, boolean placeholder, boolean template) {
+    this.id = id;
+    this.type = TableType.TABLE;
+    this.placeholder = placeholder;
+    this.template = template;
+  }
+
+  /**
+   * Private constructor for creating template-based instances with columns.
+   */
+  private TableDefinition(
+      TableId id,
+      Map<String, ColumnDefinition> columnsByName,
+      Map<String, String> pkColumnNames,
+      TableType type,
+      boolean template
+  ) {
+    this.id = id;
+    this.type = type;
+    this.placeholder = false;
+    this.template = template;
+    this.columnsByName.putAll(columnsByName);
+    this.pkColumnNames.putAll(pkColumnNames);
+  }
 
   public TableDefinition(
       TableId id,
@@ -44,6 +83,8 @@ public class TableDefinition {
   ) {
     this.id = id;
     this.type = Objects.requireNonNull(type);
+    this.placeholder = false;
+    this.template = false;
     for (ColumnDefinition defn : columns) {
       String columnName = defn.id().name();
       columnsByName.put(
@@ -57,6 +98,41 @@ public class TableDefinition {
         );
       }
     }
+  }
+
+  /**
+   * Returns true if this is a placeholder definition (table exists but full metadata not loaded).
+   */
+  public boolean isPlaceholder() {
+    return placeholder;
+  }
+
+  /**
+   * Returns true if this is a template-based definition (derived from another schema's table).
+   */
+  public boolean isTemplate() {
+    return template;
+  }
+
+  /**
+   * Create a new TableDefinition with the same columns but for a different table ID.
+   * The resulting definition is marked as template-based.
+   * Used when applying a template from one schema to another schema's table.
+   *
+   * @param newTableId the new table ID to use
+   * @return a new TableDefinition with the same columns but different table ID
+   */
+  public TableDefinition forTableId(TableId newTableId) {
+    if (this.id.equals(newTableId)) {
+      return this;
+    }
+    // Create new column definitions with the new table ID
+    Map<String, ColumnDefinition> newColumnsByName = new LinkedHashMap<>();
+    for (Map.Entry<String, ColumnDefinition> entry : this.columnsByName.entrySet()) {
+      ColumnDefinition newColDef = entry.getValue().forTable(newTableId);
+      newColumnsByName.put(entry.getKey(), newColDef);
+    }
+    return new TableDefinition(newTableId, newColumnsByName, this.pkColumnNames, this.type, true);
   }
 
   public TableId id() {

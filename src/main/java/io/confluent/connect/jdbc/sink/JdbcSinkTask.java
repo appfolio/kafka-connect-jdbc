@@ -68,8 +68,33 @@ public class JdbcSinkTask extends SinkTask {
     } else {
       dialect = DatabaseDialects.findBestFor(config.connectionUrl, config);
     }
-    final DbStructure dbStructure = new DbStructure(dialect);
-    log.info("Initializing writer using SQL dialect: {}", dialect.getClass().getSimpleName());
+
+    // Get connector name for cache isolation - all tasks share the same cache
+    String connectorName = config.originalsStrings().get("name");
+    final DbStructure dbStructure = new DbStructure(dialect, connectorName);
+
+    log.info("Initializing writer using SQL dialect: {} for connector: {}",
+             dialect.getClass().getSimpleName(), connectorName);
+
+    // Pre-warm the table cache and templates if schema prefix is configured
+    String schemaPrefix = config.originalsStrings().get("table.cache.schema.prefix");
+    if (schemaPrefix != null && !schemaPrefix.isEmpty()) {
+      try {
+        java.sql.Connection conn = dialect.getConnection();
+        try {
+          String catalogName = conn.getCatalog();
+          dbStructure.prewarmTableCache(conn, schemaPrefix, catalogName);
+          log.info("Table cache pre-warmed with schema prefix '{}', cache size: {}, templates: {}",
+                   schemaPrefix, dbStructure.getTableCacheSize(), dbStructure.getTemplateCacheSize());
+        } finally {
+          conn.close();
+        }
+      } catch (java.sql.SQLException e) {
+        log.warn("Failed to pre-warm table cache: {}. Tables will be discovered on first access.",
+                 e.getMessage());
+      }
+    }
+
     writer = new JdbcDbWriter(config, dialect, dbStructure);
     log.info("JDBC writer initialized");
   }

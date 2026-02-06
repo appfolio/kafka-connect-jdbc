@@ -44,9 +44,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -659,6 +661,73 @@ public class PostgreSqlDatabaseDialect extends GenericDatabaseDialect {
     }
 
     return defn.scale();
+  }
+
+  /**
+   * Override buildCreateTableStatement to use "CREATE TABLE IF NOT EXISTS" syntax.
+   * This eliminates race conditions when multiple tasks try to create the same table
+   * simultaneously. PostgreSQL supports this syntax.
+   *
+   * @param table  the table to create
+   * @param fields the fields (columns) for the table
+   * @return the CREATE TABLE statement
+   */
+  @Override
+  public String buildCreateTableStatement(
+      TableId table,
+      Collection<SinkRecordField> fields
+  ) {
+    ExpressionBuilder builder = expressionBuilder();
+
+    final List<String> pkFieldNames = extractPrimaryKeyFieldNames(fields);
+    builder.append("CREATE TABLE IF NOT EXISTS ");
+    builder.append(table);
+    builder.append(" (");
+    writeColumnsSpec(builder, fields);
+    if (!pkFieldNames.isEmpty()) {
+      builder.append(",");
+      builder.append(System.lineSeparator());
+      builder.append("PRIMARY KEY(");
+      builder.appendList()
+             .delimitedBy(",")
+             .transformedBy(ExpressionBuilder.quote())
+             .of(pkFieldNames);
+      builder.append(")");
+    }
+    builder.append(")");
+    log.debug("Built CREATE TABLE statement: {}", builder.toString());
+    return builder.toString();
+  }
+
+  /**
+   * Override buildAlterTable to use "ADD COLUMN IF NOT EXISTS" syntax.
+   * This eliminates race conditions when multiple tasks try to add the same column
+   * simultaneously. PostgreSQL 9.6+ supports this syntax.
+   *
+   * @param table  the table to alter
+   * @param fields the fields (columns) to add
+   * @return list of ALTER TABLE statements
+   */
+  @Override
+  public List<String> buildAlterTable(
+      TableId table,
+      Collection<SinkRecordField> fields
+  ) {
+    // Use individual ALTER TABLE statements with IF NOT EXISTS for each column
+    // This ensures race conditions don't cause failures
+    List<String> statements = new ArrayList<>();
+    
+    for (SinkRecordField field : fields) {
+      ExpressionBuilder builder = expressionBuilder();
+      builder.append("ALTER TABLE ");
+      builder.append(table);
+      builder.append(" ADD COLUMN IF NOT EXISTS ");
+      writeColumnSpec(builder, field);
+      statements.add(builder.toString());
+      log.debug("Built ALTER TABLE statement: {}", builder.toString());
+    }
+    
+    return statements;
   }
 
 }
