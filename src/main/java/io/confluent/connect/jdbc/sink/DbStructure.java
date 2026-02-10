@@ -143,35 +143,18 @@ public class DbStructure {
           // Continue to amendIfNecessary to check if columns need to be added
         } else if ("23505".equals(sqlState) && errorMsg != null 
                    && errorMsg.contains("pg_type_typname_nsp_index")) {
-          // Handle PostgreSQL race condition during CREATE TABLE:
-          // When two tasks try to create the same table simultaneously, the type creation
-          // can fail even with IF NOT EXISTS because PostgreSQL creates a composite type
-          // for each table, and that type creation doesn't have IF NOT EXISTS semantics.
-          // Error: duplicate key value violates unique constraint "pg_type_typname_nsp_index"
-          log.info("Table {} type already exists (concurrent CREATE TABLE race condition), "
-                   + "rolling back and refreshing cache", tableId);
-          
-          // IMPORTANT: PostgreSQL aborts the entire transaction on error.
-          // We must rollback before any other commands will work.
-          try {
-            connection.rollback();
-            log.debug("Rolled back aborted transaction for table {}", tableId);
-          } catch (SQLException rollbackEx) {
-            log.warn("Failed to rollback after pg_type race condition: {}", 
-                     rollbackEx.getMessage());
-            // If rollback fails, we can't continue - re-throw original exception
-            throw sqle;
-          }
-          
-          // After rollback, the table should exist (created by the winning task).
-          // Refresh cache to get its definition.
-          TableDefinition newDefn = tableDefns.refresh(connection, tableId);
-          if (newDefn == null) {
-            log.warn("Table {} not found after pg_type race condition rollback", tableId);
-            throw sqle;
-          }
-          log.info("Successfully recovered from pg_type race condition for table {}", tableId);
-          // Continue to amendIfNecessary to check if columns need to be added
+          // PostgreSQL race condition during CREATE TABLE: two tasks try to create the
+          // same table simultaneously. The composite type creation can fail even with
+          // IF NOT EXISTS because PostgreSQL creates a type for each table without
+          // IF NOT EXISTS semantics.
+          // IMPORTANT: We do NOT call connection.rollback() here because that would
+          // roll back ALL uncommitted writes in this transaction (including other tables
+          // and earlier batches), causing silent data loss.
+          // Instead, we let the exception propagate to JdbcDbWriter.write() which handles
+          // rollback at the correct scope, and JdbcSinkTask.put() which retries ALL records.
+          log.warn("Table {} type already exists (concurrent CREATE TABLE race condition, "
+                   + "SQLState: {}). Propagating error for full retry.", tableId, sqlState);
+          throw sqle;
         } else {
           log.warn("Create failed (SQLState: {}), will attempt amend if table already exists", 
                    sqlState, sqle);

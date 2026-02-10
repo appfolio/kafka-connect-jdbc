@@ -432,10 +432,16 @@ public class TableDefinitions {
 
   /**
    * Get the {@link TableDefinition} for the given table.
-   * 
-   * <p>This method supports template-based caching: if a template exists for the table name,
-   * it will be used instead of querying the database. If the table was marked for refresh
-   * (e.g., after an INSERT failure), the actual definition will be fetched from the database.
+   *
+   * <p>This method supports template-based caching: if a template exists for
+   * the table name, it will be used instead of querying the database. If the
+   * table was marked for refresh (e.g., after an INSERT failure due to stale
+   * template metadata), the actual definition will be fetched from the DB.
+   *
+   * <p>Safety note: if a template turns out to be stale (columns differ from
+   * the actual table), the INSERT will fail and the exception will propagate
+   * up to {@code JdbcSinkTask.put()}, which retries ALL records. The table is
+   * marked for refresh so the retry uses real metadata. No data is lost.
    *
    * @param connection the JDBC connection to use; may not be null
    * @param tableId    the table identifier; may not be null
@@ -446,13 +452,16 @@ public class TableDefinitions {
       Connection connection,
       final TableId tableId
   ) throws SQLException {
-    // 1. If marked for refresh, fetch actual from DB (handles degraded table scenario)
+    // 1. If marked for refresh, fetch actual from DB
     if (needsRefresh.remove(tableId)) {
-      log.info("Fetching actual metadata for {} (marked for refresh, connector: {})", 
-               tableId, connectorName);
+      log.info(
+          "Fetching actual metadata for {} (marked for refresh, connector: {})",
+          tableId, connectorName
+      );
       TableDefinition actual = dialect.describeTable(connection, tableId);
       if (actual != null) {
-        log.info("Refreshed metadata for table {} with {} columns", tableId, actual.columnCount());
+        log.info("Refreshed metadata for table {} with {} columns",
+                 tableId, actual.columnCount());
         cache.put(tableId, actual);
       }
       return actual;
@@ -460,64 +469,79 @@ public class TableDefinitions {
 
     TableDefinition dbTable = cache.get(tableId);
 
-    // 2. If we have a full (non-placeholder, non-template) definition, return it
-    if (dbTable != null && !dbTable.isPlaceholder() && !dbTable.isTemplate()) {
-      log.trace("Cache HIT (full) for table {} (connector: {})", tableId, connectorName);
+    // 2. Full (non-placeholder, non-template) definition — return it
+    if (dbTable != null && !dbTable.isPlaceholder()
+        && !dbTable.isTemplate()) {
+      log.trace("Cache HIT (full) for table {} (connector: {})",
+                tableId, connectorName);
       return dbTable;
     }
 
-    // 3. If we have a placeholder or template, the table exists
-    if (dbTable != null && (dbTable.isPlaceholder() || dbTable.isTemplate())) {
+    // 3. Placeholder or template — table is known to exist
+    if (dbTable != null
+        && (dbTable.isPlaceholder() || dbTable.isTemplate())) {
       // Try to use template for this table name
       String tableName = tableId.tableName();
       TableDefinition template = templates.get(tableName);
       if (template != null) {
-        log.info("Using template for table {} (connector: {})", tableId, connectorName);
+        log.info("Using template for table {} (connector: {})",
+                 tableId, connectorName);
         TableDefinition templateBased = template.forTableId(tableId);
         cache.put(tableId, templateBased);
         return templateBased;
       }
-      
+
       // No template available, fetch actual metadata
-      log.info("No template for table {}, fetching actual metadata (connector: {})", 
-               tableId, connectorName);
+      log.info(
+          "No template for table {}, fetching actual metadata "
+          + "(connector: {})",
+          tableId, connectorName
+      );
       dbTable = dialect.describeTable(connection, tableId);
       if (dbTable != null) {
-        log.info("Cached full metadata for table {} with {} columns (connector: {})", 
-                 tableId, dbTable.columnCount(), connectorName);
+        log.info(
+            "Cached full metadata for table {} with {} columns "
+            + "(connector: {})",
+            tableId, dbTable.columnCount(), connectorName
+        );
         cache.put(tableId, dbTable);
       }
       return dbTable;
     }
 
-    // 4. No cache entry - check if table exists
+    // 4. No cache entry — check if table exists
     boolean tableExists = dialect.tableExists(connection, tableId);
-    
+
     if (tableExists) {
       // Try template first
       String tableName = tableId.tableName();
       TableDefinition template = templates.get(tableName);
       if (template != null) {
-        log.info("Table {} exists, using template (connector: {})", tableId, connectorName);
+        log.info("Table {} exists, using template (connector: {})",
+                 tableId, connectorName);
         TableDefinition templateBased = template.forTableId(tableId);
         cache.put(tableId, templateBased);
         return templateBased;
       }
-      
+
       // No template, fetch actual
-      log.info("Cache MISS for table {}, fetching metadata (connector: {})", tableId, connectorName);
+      log.info("Cache MISS for table {}, fetching metadata "
+               + "(connector: {})", tableId, connectorName);
       dbTable = dialect.describeTable(connection, tableId);
       if (dbTable != null) {
-        log.info("Cached full metadata for table {} with {} columns (connector: {})", 
-                 tableId, dbTable.columnCount(), connectorName);
+        log.info(
+            "Cached full metadata for table {} with {} columns "
+            + "(connector: {})",
+            tableId, dbTable.columnCount(), connectorName
+        );
         cache.put(tableId, dbTable);
       }
       return dbTable;
     }
 
     // 5. Table doesn't exist
-    log.info("Cache MISS for table {}, table does not exist (connector: {})", 
-             tableId, connectorName);
+    log.info("Cache MISS for table {}, table does not exist "
+             + "(connector: {})", tableId, connectorName);
     return null;
   }
 

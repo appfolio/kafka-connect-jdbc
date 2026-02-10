@@ -193,12 +193,6 @@ public class BufferedRecords {
   }
 
   private void executeUpdates() throws SQLException {
-    executeUpdatesWithRetry(0);
-  }
-
-  private static final int MAX_SCHEMA_MISMATCH_RETRIES = 3;
-
-  private void executeUpdatesWithRetry(int attempt) throws SQLException {
     try {
       int[] batchStatus = updatePreparedStatement.executeBatch();
       for (int updateCount : batchStatus) {
@@ -208,111 +202,32 @@ public class BufferedRecords {
         }
       }
     } catch (SQLException sqle) {
-      // Check for column/table mismatch errors that indicate template cache is stale
-      // PostgreSQL: 42703 = undefined_column (column doesn't exist)
-      // PostgreSQL: 42P01 = undefined_table (table doesn't exist)
+      // Check for column/table mismatch errors that indicate the cached metadata is stale.
+      // PostgreSQL: 42703 = undefined_column, 42P01 = undefined_table
+      // If detected, mark the table for a cache refresh so the next retry attempt
+      // (handled by JdbcSinkTask) uses correct metadata from the database.
+      // IMPORTANT: We do NOT call connection.rollback() here because that would roll back
+      // ALL uncommitted writes in this transaction (including other tables and earlier batches).
+      // Instead, we let the exception propagate to JdbcDbWriter.write() which handles
+      // rollback at the correct scope, and JdbcSinkTask.put() which retries ALL records.
       String sqlState = findSqlStateInChain(sqle);
-      boolean isColumnMissing = "42703".equals(sqlState) || "42P01".equals(sqlState);
-      
-      // Fallback: check error message if SQLState wasn't found
-      if (!isColumnMissing) {
+      boolean isSchemaMismatch = "42703".equals(sqlState) || "42P01".equals(sqlState);
+
+      if (!isSchemaMismatch) {
         String errorMessage = getFullErrorMessage(sqle);
         if (errorMessage != null && errorMessage.contains("does not exist")) {
-          isColumnMissing = true;
-          log.info("Detected column/table mismatch via error message (SQLState was: {})", sqlState);
+          isSchemaMismatch = true;
         }
       }
-      
-      if (isColumnMissing && attempt < MAX_SCHEMA_MISMATCH_RETRIES) {
-        log.info("Schema mismatch detected for table {} (SQLState: {}, attempt {}/{}). "
-                 + "Will rollback, alter table, and retry INSERT.",
-                 tableId, sqlState, attempt + 1, MAX_SCHEMA_MISMATCH_RETRIES);
-        
-        try {
-          // Step 1: Rollback the failed transaction
-          connection.rollback();
-          log.debug("Rolled back failed transaction for table {}", tableId);
-          
-          // Step 2: Mark table for refresh and let createOrAmendIfNecessary handle it
-          dbStructure.markTableForRefresh(tableId);
-          
-          // Step 3: Re-run createOrAmendIfNecessary to fetch actual schema and add missing columns
-          dbStructure.createOrAmendIfNecessary(config, connection, tableId, fieldsMetadata);
-          log.info("Successfully amended table {} with missing columns", tableId);
-          
-          // Step 4: Rebuild the prepared statement with the updated table definition
-          String insertSql = rebuildInsertSql();
-          close();
-          updatePreparedStatement = dbDialect.createPreparedStatement(connection, insertSql);
-          updateStatementBinder = dbDialect.statementBinder(
-              updatePreparedStatement,
-              config.pkMode,
-              new SchemaPair(keySchema, valueSchema),
-              fieldsMetadata,
-              dbStructure.tableDefinition(connection, tableId),
-              config.insertMode
-          );
-          log.debug("Rebuilt prepared statement for table {}", tableId);
-          
-          // Step 5: Re-bind all records and retry
-          for (SinkRecord record : records) {
-            if (record.value() != null) {
-              updateStatementBinder.bindRecord(record);
-            }
-          }
-          log.info("Re-bound {} records for table {}, retrying INSERT", records.size(), tableId);
-          
-          // Step 6: Retry the batch
-          executeUpdatesWithRetry(attempt + 1);
-          return;
-          
-        } catch (SQLException retryEx) {
-          log.warn("Failed to recover from schema mismatch for table {}: {}", 
-                   tableId, retryEx.getMessage());
-          // Still mark for refresh so next top-level retry has a chance
-          dbStructure.markTableForRefresh(tableId);
-          throw sqle; // Throw original exception
-        } catch (TableAlterOrCreateException tace) {
-          log.warn("Failed to alter table {} during recovery: {}", tableId, tace.getMessage());
-          dbStructure.markTableForRefresh(tableId);
-          throw sqle;
-        }
-      } else {
-        if (isColumnMissing) {
-          log.warn("Schema mismatch for table {} after {} attempts, giving up", 
-                   tableId, attempt);
-        }
-        dbStructure.markTableForRefresh(tableId);
-        throw sqle;
-      }
-    }
-  }
 
-  private String rebuildInsertSql() throws SQLException {
-    switch (config.insertMode) {
-      case INSERT:
-        return dbDialect.buildInsertStatement(
-            tableId,
-            asColumns(fieldsMetadata.keyFieldNames),
-            asColumns(fieldsMetadata.nonKeyFieldNames),
-            dbStructure.tableDefinition(connection, tableId)
-        );
-      case UPSERT:
-        return dbDialect.buildUpsertQueryStatement(
-            tableId,
-            asColumns(fieldsMetadata.keyFieldNames),
-            asColumns(fieldsMetadata.nonKeyFieldNames),
-            dbStructure.tableDefinition(connection, tableId)
-        );
-      case UPDATE:
-        return dbDialect.buildUpdateStatement(
-            tableId,
-            asColumns(fieldsMetadata.keyFieldNames),
-            asColumns(fieldsMetadata.nonKeyFieldNames),
-            dbStructure.tableDefinition(connection, tableId)
-        );
-      default:
-        throw new ConnectException("Invalid insert mode");
+      if (isSchemaMismatch) {
+        log.warn("Schema mismatch detected for table {} (SQLState: {}). "
+                 + "Marking table for cache refresh and propagating error for full retry.",
+                 tableId, sqlState);
+        dbStructure.markTableForRefresh(tableId);
+      }
+
+      throw sqle;
     }
   }
 
@@ -325,35 +240,31 @@ public class BufferedRecords {
     // First check the main exception
     String sqlState = sqle.getSQLState();
     if (sqlState != null && !sqlState.isEmpty()) {
-      log.trace("Found SQLState {} on main exception", sqlState);
       return sqlState;
     }
-    
+
     // Check chained SQL exceptions (getNextException)
     SQLException next = sqle.getNextException();
     while (next != null) {
       sqlState = next.getSQLState();
       if (sqlState != null && !sqlState.isEmpty()) {
-        log.trace("Found SQLState {} via getNextException chain", sqlState);
         return sqlState;
       }
       next = next.getNextException();
     }
-    
+
     // Check cause chain (getCause)
     Throwable cause = sqle.getCause();
     while (cause != null) {
       if (cause instanceof SQLException) {
         sqlState = ((SQLException) cause).getSQLState();
         if (sqlState != null && !sqlState.isEmpty()) {
-          log.trace("Found SQLState {} via getCause chain", sqlState);
           return sqlState;
         }
       }
       cause = cause.getCause();
     }
-    
-    log.debug("Could not find SQLState in exception chain for: {}", sqle.getClass().getName());
+
     return null;
   }
 
@@ -365,7 +276,7 @@ public class BufferedRecords {
     if (sqle.getMessage() != null) {
       sb.append(sqle.getMessage());
     }
-    
+
     SQLException next = sqle.getNextException();
     while (next != null) {
       if (next.getMessage() != null) {
@@ -373,7 +284,7 @@ public class BufferedRecords {
       }
       next = next.getNextException();
     }
-    
+
     Throwable cause = sqle.getCause();
     while (cause != null) {
       if (cause.getMessage() != null) {
@@ -381,7 +292,7 @@ public class BufferedRecords {
       }
       cause = cause.getCause();
     }
-    
+
     return sb.toString();
   }
 
